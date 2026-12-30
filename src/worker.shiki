@@ -1,0 +1,100 @@
+import std.db
+import std.retry
+import queue.{Queue, Job}
+
+/// Time to store the outcome after the handler was stopped by its time limit.
+const GRACE_MS: Int = 10000
+
+pub struct Worker {
+  queue: Queue,
+  timeout_ms: Int,
+  base_ms: Int,
+  max_ms: Int,
+}
+
+/// Each attempt is stopped after `timeout_ms`. Retries wait from 1 second up to 1 hour.
+pub fn worker(queue: Queue, timeout_ms: Int) -> Result[Worker, String] {
+  if timeout_ms < 1 || timeout_ms > 86400000 {
+    return Err("expected a time limit of 1 ms to 1 day")
+  }
+  Ok(Worker { queue, timeout_ms, base_ms: 1000, max_ms: 3600000 })
+}
+
+pub enum Step {
+  Idle,
+  Done(Int),
+  /// The job id and the delay before the next attempt in milliseconds.
+  Retrying(Int, Int),
+  Failed(Int),
+  /// The lease expired and another worker owns the job.
+  Lost(Int),
+}
+
+/// Exponential backoff with jitter that differs between jobs.
+pub fn delay_after(job: Job, base_ms: Int, max_ms: Int) -> Result[Int, String] {
+  let last = if job.attempt > 64 { 63 } else { job.attempt - 1 }
+  retry.delay_ms(retry.backoff_options(64, base_ms, max_ms, job.id)?, last)
+}
+
+impl Worker {
+  /// The delay doubles from `base_ms` on every attempt and never exceeds `max_ms`.
+  pub fn backoff(self: Self, base_ms: Int, max_ms: Int) -> Result[Worker, String] {
+    let _ = retry.backoff_options(64, base_ms, max_ms, 0)?
+    Ok(Worker { base_ms, max_ms, ..self })
+  }
+
+  /// Take one due job, run it and store the outcome. A handler may run more than
+  /// once for the same job, so make it idempotent or use finish_in.
+  pub async fn step(self: Self, handler: async fn(Job) -> Result[Unit, String] effects { Async | e }) -> Result[Step, db.DbError] effects { Async, Clock, Database | e } {
+    let queue = self.queue
+    let Some(job) = await queue.take(self.timeout_ms + GRACE_MS)? else {
+      return Ok(Idle)
+    }
+    let result = match await Task.timeout(self.timeout_ms, handler(job)) {
+      Ok(inner) => inner,
+      Err(message) => Err(message),
+    }
+    match result {
+      Ok(_) => Ok(if await queue.finish(job)? { Done(job.id) } else { Lost(job.id) }),
+      Err(reason) => {
+        if job.attempt >= job.max_attempts {
+          return Ok(if await queue.bury(job, reason)? { Failed(job.id) } else { Lost(job.id) })
+        }
+        let wait = delay_after(job, self.base_ms, self.max_ms).unwrap_or(self.max_ms)
+        Ok(if await queue.again(job, reason, wait)? { Retrying(job.id, wait) } else { Lost(job.id) })
+      },
+    }
+  }
+
+  /// Run until no job is due. Returns the number of attempts made.
+  pub async fn drain(self: Self, handler: async fn(Job) -> Result[Unit, String] effects { Async | e }) -> Result[Int, db.DbError] effects { Async, Clock, Database | e } {
+    let mut count = 0
+    loop {
+      match await self.step(handler)? {
+        Idle => return Ok(count),
+        _ => { count = count + 1 },
+      }
+    }
+  }
+
+  /// Run until a permanent database error, polling every `idle_ms` when nothing is
+  /// due (up to 10 seconds unless the policy raises timeout_ms). Stopping the process is safe: an unfinished job is offered again later.
+  pub async fn run(self: Self, idle_ms: Int, handler: async fn(Job) -> Result[Unit, String] effects { Async | e }) -> Result[Unit, db.DbError] effects { Async, Clock, Database | e } {
+    if idle_ms < 1 {
+      return Err(db.Query("expected a positive polling interval"))
+    }
+    loop {
+      let rest = match await self.step(handler) {
+        Ok(Idle) => true,
+        Ok(_) => false,
+        Err(err) => if db.retryable(err) { true } else {
+          return Err(err)
+        },
+      }
+      if rest {
+        // Longer sleeps than the host policy allows fail at once; do not spin.
+        (await Task.sleep(idle_ms)).map_err(fn(message: String) { db.Query(message) })?
+      }
+    }
+  }
+}

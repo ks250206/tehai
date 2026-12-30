@@ -1,0 +1,48 @@
+// All SQL lives here. `due_at` is the start time of a ready job and the lease
+// expiry of a running one, so one index finds both new and abandoned work.
+
+fn schema(id: String) -> String {
+  "CREATE TABLE tehai_jobs(\n" +
+    "  id " + id + ",\n" +
+    "  queue TEXT NOT NULL,\n" +
+    "  payload TEXT NOT NULL,\n" +
+    "  dedup_key TEXT,\n" +
+    "  state TEXT NOT NULL CHECK (state IN ('ready', 'running', 'done', 'failed')),\n" +
+    "  attempt BIGINT NOT NULL,\n" +
+    "  max_attempts BIGINT NOT NULL,\n" +
+    "  claim BIGINT NOT NULL,\n" +
+    "  due_at BIGINT NOT NULL,\n" +
+    "  last_error TEXT,\n" +
+    "  created_at BIGINT NOT NULL,\n" +
+    "  updated_at BIGINT NOT NULL\n" +
+    ");\n" +
+    "CREATE INDEX tehai_jobs_due ON tehai_jobs(queue, due_at, id) WHERE state IN ('ready', 'running');\n" +
+    "CREATE INDEX tehai_jobs_state ON tehai_jobs(queue, state, id);\n" +
+    "CREATE UNIQUE INDEX tehai_jobs_key ON tehai_jobs(queue, dedup_key) WHERE state IN ('ready', 'running');"
+}
+
+/// DDL for the job table. Apply it with your migration tool.
+pub fn sqlite_schema() -> String { schema("INTEGER PRIMARY KEY AUTOINCREMENT") }
+pub fn postgres_schema() -> String { schema("BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY") }
+
+fn statements(mark: String, lock: String) -> Array[(String, String)] {
+  let numbered = fn(sql: String) { sql.replace("@", mark) }
+  // `claim` grows on every take, so a worker that lost its lease matches no row.
+  let owned = " WHERE id = @1 AND claim = @2 AND state = 'running'"
+  [
+    ("tehai_push", numbered("INSERT INTO tehai_jobs(queue, payload, dedup_key, state, attempt, max_attempts, claim, due_at, created_at, updated_at) VALUES (@1, @2, @3, 'ready', 0, @4, 0, @5, @6, @6) ON CONFLICT DO NOTHING RETURNING id")),
+    ("tehai_take", numbered("UPDATE tehai_jobs SET state = 'running', attempt = attempt + 1, claim = claim + 1, due_at = @3, updated_at = @2 WHERE id = (SELECT id FROM tehai_jobs WHERE queue = @1 AND state IN ('ready', 'running') AND due_at <= @2 ORDER BY due_at, id LIMIT 1" + lock + ") RETURNING id, queue, payload, attempt, max_attempts, claim")),
+    ("tehai_finish", numbered("UPDATE tehai_jobs SET state = 'done', last_error = NULL, updated_at = @3 WHERE id = @1 AND claim = @2 AND state IN ('running', 'done')")),
+    ("tehai_again", numbered("UPDATE tehai_jobs SET state = 'ready', due_at = @3, last_error = @4, updated_at = @5" + owned)),
+    ("tehai_bury", numbered("UPDATE tehai_jobs SET state = 'failed', last_error = @3, updated_at = @4" + owned)),
+    ("tehai_failed", numbered("SELECT id, payload, attempt, last_error, updated_at AS failed_at FROM tehai_jobs WHERE queue = @1 AND state = 'failed' ORDER BY id LIMIT @2 OFFSET @3")),
+    ("tehai_retry", numbered("UPDATE tehai_jobs SET state = 'ready', attempt = 0, due_at = @3, updated_at = @3 WHERE id = @1 AND queue = @2 AND state = 'failed'")),
+    ("tehai_discard", numbered("DELETE FROM tehai_jobs WHERE id = @1 AND queue = @2 AND state = 'failed'")),
+    ("tehai_purge", numbered("DELETE FROM tehai_jobs WHERE queue = @1 AND state = 'done' AND updated_at < @2")),
+    ("tehai_counts", numbered("SELECT state, count(*) AS jobs FROM tehai_jobs WHERE queue = @1 GROUP BY state")),
+  ]
+}
+
+/// Named statements to add to the `statements` of the database policy.
+pub fn sqlite_statements() -> Array[(String, String)] { statements("?", "") }
+pub fn postgres_statements() -> Array[(String, String)] { statements("$", " FOR UPDATE SKIP LOCKED") }

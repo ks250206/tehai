@@ -1,0 +1,15 @@
+{
+  "schemaVersion": 1,
+  "abiVersion": 4,
+  "packages": [
+    {
+      "name": "tehai",
+      "version": "0.1.0",
+      "source": "root",
+      "sha256": "463d5d9ecdaba6e4e42c079dbc57414cd7950d436fdf31eb07f2093817ff5aee",
+      "license": "MIT",
+      "effects": [],
+      "dependencies": {}
+    }
+  ]
+}
