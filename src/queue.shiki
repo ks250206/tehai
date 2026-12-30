@@ -1,0 +1,203 @@
+import std.db
+
+/// A named queue in a database granted by the host policy.
+pub struct Queue {
+  database: String,
+  name: String,
+}
+
+pub fn queue(database: String, name: String) -> Result[Queue, String] {
+  if database.trim().is_empty() || name.trim().is_empty() {
+    return Err("expected a database and a queue name")
+  }
+  Ok(Queue { database, name })
+}
+
+enum Due {
+  After(Int),
+  At(Int),
+}
+
+pub struct NewJob {
+  payload: String,
+  due: Due,
+  key: Option[String],
+  max_attempts: Int,
+}
+
+/// A job that starts as soon as possible and is tried up to 5 times.
+pub fn job(payload: String) -> NewJob { NewJob { payload, due: After(0), key: None, max_attempts: 5 } }
+
+impl NewJob {
+  pub fn after(self: Self, delay_ms: Int) -> Self { NewJob { due: After(delay_ms), ..self } }
+
+  /// Start time in Unix milliseconds.
+  pub fn at(self: Self, time_ms: Int) -> Self { NewJob { due: At(time_ms), ..self } }
+
+  /// Skip the push while an unfinished job in the same queue has this key.
+  pub fn unique(self: Self, key: String) -> Self { NewJob { key: Some(key), ..self } }
+  pub fn attempts(self: Self, max: Int) -> Self { NewJob { max_attempts: max, ..self } }
+}
+
+/// A job held by this worker until its lease expires.
+pub struct Job {
+  pub id: Int,
+  pub queue: String,
+  pub payload: String,
+  pub attempt: Int,
+  pub max_attempts: Int,
+  pub claim: Int,
+}
+
+pub struct FailedJob {
+  pub id: Int,
+  pub payload: String,
+  pub attempt: Int,
+  pub last_error: Option[String],
+  pub failed_at: Int,
+}
+
+pub struct Counts {
+  pub ready: Int,
+  pub running: Int,
+  pub done: Int,
+  pub failed: Int,
+}
+
+struct Id { id: Int }
+struct StateCount { state: String, jobs: Int }
+
+async fn now() -> Result[Int, db.DbError] effects { Async, Clock } {
+  match await Clock.now_millis() {
+    Ok(ms) => Ok(ms),
+    Err(message) => Err(db.classify(message)),
+  }
+}
+
+fn invalid(message: String) -> db.DbError { db.Query(message) }
+
+/// Keep the table small when an error carries a whole response body.
+fn brief(message: String) -> String { message.substring(0, 1000).unwrap_or(message) }
+
+/// Record success in the caller's transaction. The error of a lost lease makes
+/// the caller roll back, so the work and the completion are stored exactly once.
+pub async fn finish_in(tx: DbTransaction, job: Job) -> Result[Unit, db.DbError] effects { Async, Clock, Database } {
+  let at = await now()?
+  let count = db.check(await Db.execute_in(tx, "tehai_finish", (job.id, job.claim, at)))?
+  if count == 1 { Ok(()) } else { Err(db.Transaction("another worker took over the job")) }
+}
+
+impl Queue {
+  fn params(self: Self, item: NewJob, at: Int) -> Result[(String, String, Option[String], Int, Int, Int), db.DbError] {
+    if item.max_attempts < 1 || item.max_attempts > 1000 {
+      return Err(invalid("expected 1 to 1000 attempts"))
+    }
+    if item.key.unwrap_or("key").is_empty() {
+      return Err(invalid("expected a nonempty key"))
+    }
+    let due = match item.due {
+      After(ms) => at.checked_add(ms),
+      At(ms) => Some(ms),
+    }
+    let due_at = due.ok_or(invalid("start time out of range"))?
+    if due_at < 0 {
+      return Err(invalid("start time out of range"))
+    }
+    Ok((self.name, item.payload, item.key, item.max_attempts, due_at, at))
+  }
+
+  /// Returns the id, or None when the key belongs to an unfinished job.
+  pub async fn push(self: Self, item: NewJob) -> Result[Option[Int], db.DbError] effects { Async, Clock, Database } {
+    let params = self.params(item, await now()?)?
+    let rows: Result[Array[Id], String] = await Db.query(self.database, "tehai_push", params)
+    Ok(db.optional(db.check(rows)?)?.map(fn(row: Id) { row.id }))
+  }
+
+  /// The job appears only if the caller commits, together with its other changes.
+  pub async fn push_in(self: Self, tx: DbTransaction, item: NewJob) -> Result[Option[Int], db.DbError] effects { Async, Clock, Database } {
+    let params = self.params(item, await now()?)?
+    let rows: Result[Array[Id], String] = await Db.query_in(tx, "tehai_push", params)
+    Ok(db.optional(db.check(rows)?)?.map(fn(row: Id) { row.id }))
+  }
+
+  /// Hold the oldest due job for `lease_ms`. A job whose worker vanished on the
+  /// last attempt moves to the failed jobs instead of being handed out again.
+  pub async fn take(self: Self, lease_ms: Int) -> Result[Option[Job], db.DbError] effects { Async, Clock, Database } {
+    if lease_ms < 1 {
+      return Err(invalid("expected a positive lease"))
+    }
+    loop {
+      let at = await now()?
+      let until = at.checked_add(lease_ms).ok_or(invalid("lease out of range"))?
+      let rows: Result[Array[Job], String] = await Db.query(self.database, "tehai_take", (self.name, at, until))
+      let Some(found) = db.optional(db.check(rows)?)? else {
+        return Ok(None)
+      }
+      if found.attempt <= found.max_attempts {
+        return Ok(Some(found))
+      }
+      let _ = await self.bury(found, "the worker stopped before finishing")?
+    }
+  }
+
+  /// False when another worker took over. Repeating it after finish_in is harmless.
+  pub async fn finish(self: Self, job: Job) -> Result[Bool, db.DbError] effects { Async, Clock, Database } {
+    let at = await now()?
+    Ok(db.check(await Db.execute(self.database, "tehai_finish", (job.id, job.claim, at)))? == 1)
+  }
+
+  /// Give the job back and offer it again after `delay_ms`.
+  pub async fn again(self: Self, job: Job, reason: String, delay_ms: Int) -> Result[Bool, db.DbError] effects { Async, Clock, Database } {
+    let at = await now()?
+    let due_at = at.checked_add(delay_ms).ok_or(invalid("delay out of range"))?
+    Ok(db.check(await Db.execute(self.database, "tehai_again", (job.id, job.claim, due_at, brief(reason), at)))? == 1)
+  }
+
+  /// Move the job to the failed jobs without further attempts.
+  pub async fn bury(self: Self, job: Job, reason: String) -> Result[Bool, db.DbError] effects { Async, Clock, Database } {
+    let at = await now()?
+    Ok(db.check(await Db.execute(self.database, "tehai_bury", (job.id, job.claim, brief(reason), at)))? == 1)
+  }
+
+  pub async fn failed(self: Self, limit: Int, offset: Int) -> Result[Array[FailedJob], db.DbError] effects { Async, Database } {
+    if limit < 1 || offset < 0 {
+      return Err(invalid("expected positive limit and non-negative offset"))
+    }
+    let rows: Result[Array[FailedJob], String] = await Db.query(self.database, "tehai_failed", (self.name, limit, offset))
+    db.check(rows)
+  }
+
+  /// Start a failed job over. Fails with Constraint if its key is in use again.
+  pub async fn retry(self: Self, id: Int) -> Result[Bool, db.DbError] effects { Async, Clock, Database } {
+    let at = await now()?
+    Ok(db.check(await Db.execute(self.database, "tehai_retry", (id, self.name, at)))? == 1)
+  }
+
+  /// Delete a failed job.
+  pub async fn discard(self: Self, id: Int) -> Result[Bool, db.DbError] effects { Async, Database } {
+    Ok(db.check(await Db.execute(self.database, "tehai_discard", (id, self.name)))? == 1)
+  }
+
+  /// Delete jobs that finished more than `age_ms` ago. Returns the number removed.
+  pub async fn purge(self: Self, age_ms: Int) -> Result[Int, db.DbError] effects { Async, Clock, Database } {
+    if age_ms < 0 {
+      return Err(invalid("expected a non-negative age"))
+    }
+    let before = (await now()?) - age_ms
+    db.check(await Db.execute(self.database, "tehai_purge", (self.name, before)))
+  }
+
+  pub async fn counts(self: Self) -> Result[Counts, db.DbError] effects { Async, Database } {
+    let rows: Result[Array[StateCount], String] = await Db.query(self.database, "tehai_counts", self.name)
+    let mut total = Counts { ready: 0, running: 0, done: 0, failed: 0 }
+    for row in db.check(rows)? {
+      total = match row.state {
+        "ready" => Counts { ready: row.jobs, ..total },
+        "running" => Counts { running: row.jobs, ..total },
+        "done" => Counts { done: row.jobs, ..total },
+        _ => Counts { failed: row.jobs, ..total },
+      }
+    }
+    Ok(total)
+  }
+}

@@ -1,0 +1,30 @@
+{
+  "schemaVersion": 1,
+  "abiVersion": 4,
+  "packages": [
+    {
+      "name": "orders",
+      "version": "0.1.0",
+      "source": "root",
+      "sha256": "4213d78c6b73b76eff00af02eacba983c10c2b83dfcccbeebb2c302d97454a33",
+      "license": null,
+      "effects": [],
+      "dependencies": {
+        "tehai": 1
+      }
+    },
+    {
+      "name": "tehai",
+      "version": "0.1.0",
+      "source": "path",
+      "sha256": "18bfad9b9136477395557b91ecf85c993392dbfd9282075c521829710a80a73d",
+      "license": "MIT",
+      "effects": [
+        "Async",
+        "Clock",
+        "Database"
+      ],
+      "dependencies": {}
+    }
+  ]
+}

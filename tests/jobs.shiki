@@ -1,0 +1,43 @@
+import tehai
+
+fn sample(id: Int, attempt: Int) -> tehai.Job {
+  tehai.Job { id, queue: "mail", payload: "{}", attempt, max_attempts: 5, claim: 1 }
+}
+
+@test fn statements_differ_only_in_markers_and_locking() {
+  let lite = tehai.sqlite_statements()
+  let pg = tehai.postgres_statements()
+  assert lite.len() == pg.len()
+  for i in 0..<lite.len() {
+    assert lite[i].0 == pg[i].0
+    assert lite[i].1 == pg[i].1.replace("$", "?").replace(" FOR UPDATE SKIP LOCKED", "")
+    assert !lite[i].1.contains("@")
+  }
+}
+
+@test fn delays_double_up_to_the_limit() {
+  let mut previous = 0
+  for attempt in 1..<8 {
+    let wait = tehai.delay_after(sample(7, attempt), 1000, 60000).unwrap()
+    let cap = if attempt > 6 { 60000 } else { 1000 << (attempt - 1) }
+    assert wait >= cap / 2 && wait <= cap
+    previous = wait
+  }
+  assert previous >= 30000
+  assert tehai.delay_after(sample(7, 900), 1000, 60000).unwrap() >= 30000
+  assert tehai.delay_after(sample(1, 3), 1000, 60000).unwrap() != tehai.delay_after(sample(2, 3), 1000, 60000).unwrap()
+}
+
+@test fn invalid_settings_are_rejected() {
+  assert tehai.queue("app", " ").is_err()
+  assert tehai.queue("", "mail").is_err()
+  let queue = tehai.queue("app", "mail").unwrap()
+  assert tehai.worker(queue, 0).is_err()
+  assert tehai.worker(queue, 1000).unwrap().backoff(100, 10).is_err()
+}
+
+@test fn long_unicode_text_is_cut_by_characters() {
+  let text = "あ".repeat(1200)
+  assert text.substring(0, 1000).unwrap() == "あ".repeat(1000)
+  assert "短い".substring(0, 1000).is_none()
+}

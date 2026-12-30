@@ -1,0 +1,143 @@
+// Behaviour checks against a real database. Every scenario uses its own queue.
+import std.db
+import tehai
+
+fn text(err: db.DbError) -> String { db.describe(err) }
+
+async fn succeed(_job: tehai.Job) -> Result[Unit, String] effects { Async } { Ok(()) }
+async fn refuse(job: tehai.Job) -> Result[Unit, String] effects { Async } { Err("refused " + job.payload) }
+async fn hang(_job: tehai.Job) -> Result[Unit, String] effects { Async, Clock } {
+  await Task.sleep(5000)?
+  Ok(())
+}
+
+async fn transactions() -> Result[Unit, db.DbError] effects { Async, Clock, Database } {
+  let queue = tehai.queue("app", "transactions").unwrap()
+  let tx = db.check(await Db.begin("app"))?
+  assert (await queue.push_in(tx, tehai.job("lost"))?).is_some()
+  db.check(await Db.rollback(tx))?
+  assert (await queue.take(1000)?).is_none()
+  let kept = db.check(await Db.begin("app"))?
+  let id = (await queue.push_in(kept, tehai.job("kept"))?).unwrap()
+  db.check(await Db.commit(kept))?
+  let job = (await queue.take(60000)?).unwrap()
+  assert job.id == id && job.payload == "kept" && job.attempt == 1 && job.queue == "transactions"
+  assert (await queue.take(60000)?).is_none()
+  assert await queue.finish(job)?
+  Ok(())
+}
+
+async fn order_and_time() -> Result[Unit, db.DbError] effects { Async, Clock, Database } {
+  let queue = tehai.queue("app", "time").unwrap()
+  let _ = await queue.push(tehai.job("later").after(700))?
+  let _ = await queue.push(tehai.job("second").at(2))?
+  let _ = await queue.push(tehai.job("first").at(1))?
+  assert (await queue.take(60000)?).unwrap().payload == "first"
+  assert (await queue.take(60000)?).unwrap().payload == "second"
+  assert (await queue.take(60000)?).is_none()
+  let _ = await Task.sleep(800)
+  assert (await queue.take(60000)?).unwrap().payload == "later"
+  assert (await queue.push(tehai.job("x").attempts(0))).is_err()
+  assert (await queue.push(tehai.job("x").after(-9000000000000))).is_err()
+  Ok(())
+}
+
+async fn unique_keys() -> Result[Unit, db.DbError] effects { Async, Clock, Database } {
+  let queue = tehai.queue("app", "unique").unwrap()
+  let other = tehai.queue("app", "unique-other").unwrap()
+  let item = tehai.job("a").unique("key").attempts(1)
+  assert (await queue.push(item)?).is_some()
+  assert (await queue.push(item)?).is_none()
+  assert (await other.push(item)?).is_some()
+  let worker = tehai.worker(queue, 1000).unwrap()
+  let step = await worker.step(refuse)?
+  let tehai.Step.Failed(id) = step else { panic("expected a failed job") }
+  // A failed job frees its key. Retrying it must not create a second active job.
+  assert (await queue.push(item)?).is_some()
+  assert match await queue.retry(id) { Err(db.Constraint(_)) => true, _ => false }
+  assert await worker.drain(succeed)? == 1
+  assert await queue.retry(id)?
+  assert await worker.drain(succeed)? == 1
+  let total = await queue.counts()?
+  assert total.done == 2 && total.ready == 0 && total.failed == 0
+  Ok(())
+}
+
+async fn retries() -> Result[Unit, db.DbError] effects { Async, Clock, Database } {
+  let queue = tehai.queue("app", "retries").unwrap()
+  let worker = tehai.worker(queue, 300).unwrap().backoff(200, 400).unwrap()
+  let id = (await queue.push(tehai.job("p").attempts(2))?).unwrap()
+  let first = await worker.step(refuse)?
+  assert match first { tehai.Step.Retrying(n, wait) => n == id && wait >= 100 && wait <= 200, _ => false }
+  assert match await worker.step(refuse)? { tehai.Step.Idle => true, _ => false }
+  let _ = await Task.sleep(250)
+  assert match await worker.step(hang)? { tehai.Step.Failed(n) => n == id, _ => false }
+  let failed = await queue.failed(10, 0)?
+  assert failed.len() == 1 && failed[0].id == id && failed[0].attempt == 2 && failed[0].last_error == Some("timeout")
+  assert await queue.retry(id)?
+  assert !(await queue.retry(id)?)
+  assert match await worker.step(refuse)? { tehai.Step.Retrying(_, _) => true, _ => false }
+  let _ = await Task.sleep(250)
+  let _ = await worker.step(refuse)?
+  assert (await queue.failed(10, 0)?)[0].last_error == Some("refused p")
+  assert await queue.discard(id)?
+  assert (await queue.failed(10, 0)?).is_empty()
+  Ok(())
+}
+
+async fn takeover() -> Result[Unit, db.DbError] effects { Async, Clock, Database } {
+  let queue = tehai.queue("app", "takeover").unwrap()
+  let _ = await queue.push(tehai.job("slow").attempts(2))?
+  let stale = (await queue.take(1)?).unwrap()
+  let _ = await Task.sleep(20)
+  let current = (await queue.take(60000)?).unwrap()
+  assert current.id == stale.id && current.attempt == 2 && current.claim > stale.claim
+  // The first worker wakes up. None of its results may count.
+  assert !(await queue.finish(stale)?)
+  assert !(await queue.again(stale, "late", 0)?)
+  assert !(await queue.bury(stale, "late")?)
+  let tx = db.check(await Db.begin("app"))?
+  assert match await tehai.finish_in(tx, stale) { Err(db.Transaction(_)) => true, _ => false }
+  db.check(await Db.rollback(tx))?
+  assert await queue.finish(current)?
+  assert await queue.finish(current)?
+  assert await queue.purge(60000)? == 0
+  let _ = await Task.sleep(20)
+  assert await queue.purge(0)? == 1
+  // A job that kills its worker every time ends up in the failed jobs.
+  let _ = await queue.push(tehai.job("poison").attempts(1))?
+  let _ = await queue.take(1)?
+  let _ = await Task.sleep(20)
+  assert (await queue.take(1000)?).is_none()
+  assert (await queue.failed(1, 0)?)[0].last_error == Some("the worker stopped before finishing")
+  Ok(())
+}
+
+async fn polling() -> Result[Unit, db.DbError] effects { Async, Clock, Database } {
+  let queue = tehai.queue("app", "polling").unwrap()
+  let worker = tehai.worker(queue, 1000).unwrap()
+  let _ = await queue.push(tehai.job("now"))?
+  let _ = await queue.push(tehai.job("soon").after(200))?
+  // run never returns by itself, so the limit ends it.
+  assert (await Task.timeout(1000, worker.run(50, succeed))).is_err()
+  assert (await queue.counts()?).done == 2
+  // The host refuses to sleep this long. The worker must stop, not spin.
+  assert match await Task.timeout(1000, worker.run(700000, succeed)) { Ok(Err(_)) => true, _ => false }
+  Ok(())
+}
+
+pub async fn verify() -> Result[Unit, String] effects { Async, Clock, Console, Database } {
+  (await transactions()).map_err(text)?
+  println("push with a transaction OK")
+  (await order_and_time()).map_err(text)?
+  println("order and start time OK")
+  (await unique_keys()).map_err(text)?
+  println("unique keys OK")
+  (await retries()).map_err(text)?
+  println("retry, time limit and failed jobs OK")
+  (await takeover()).map_err(text)?
+  println("takeover OK")
+  (await polling()).map_err(text)?
+  println("polling OK")
+  Ok(())
+}

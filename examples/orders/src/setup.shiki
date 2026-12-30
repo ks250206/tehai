@@ -1,0 +1,30 @@
+import std.serde
+import tehai
+
+/// The host policy on the first line, then the schema.
+pub fn files(postgres: Bool) -> String {
+  let mark = if postgres { "$" } else { "?" }
+  let mut statements = if postgres { tehai.postgres_statements() } else { tehai.sqlite_statements() }
+  statements = statements.push(("order_add", "INSERT INTO orders(number) VALUES (" + mark + "1)"))
+  statements = statements.push(("delivery_add", "INSERT INTO deliveries(number, worker) VALUES (" + mark + "1, " + mark + "2)"))
+  let mut entries: Array[(String, serde.Value)] = []
+  for (name, sql) in statements { entries = entries.push((name, serde.Text(sql))) }
+  let target = if postgres {
+    [
+      ("driver", serde.Text("postgres")),
+      ("address", serde.Text("127.0.0.1:5432")),
+      ("user", serde.Text("tehai")),
+      ("database", serde.Text("tehai")),
+      ("password_env", serde.Text("TEHAI_PG_PASSWORD")),
+    ]
+  } else {
+    [("driver", serde.Text("sqlite")), ("path", serde.Text("app.sqlite3")), ("read_only", serde.Bool(false))]
+  }
+  let grant = serde.Object(target.push(("statements", serde.Object(entries))))
+  let policy = serde.stringify_json(serde.Object([("databases", serde.Object([("app", grant)]))]))
+  let schema = if postgres { tehai.postgres_schema() } else { tehai.sqlite_schema() }
+  // No unique constraint on deliveries: a job stored twice must be visible.
+  policy + "\n" + schema +
+    "\nCREATE TABLE orders(number BIGINT NOT NULL PRIMARY KEY);" +
+    "\nCREATE TABLE deliveries(number BIGINT NOT NULL, worker TEXT NOT NULL);"
+}
