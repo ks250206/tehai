@@ -73,7 +73,7 @@ let handler = async fn(job: tehai.Job) -> Result[Unit, String] effects { Async, 
 
 - `run` は動き続けます。待っているジョブをすべて処理して終えるなら `tehai.drain(worker, handler)`、1件だけなら `tehai.step(worker, handler)` を使います。
 - `worker(queue, timeout_ms)` は、1回の処理を `timeout_ms` で打ち切ります。ワーカーがジョブを確保する期限は、それより10秒長くなります。
-- `run(idle_ms, handler)` は処理を続け、ジョブがなければ `idle_ms` ごとに確認します。既定のポリシーで指定できるのは10秒までです。延ばす場合はポリシーの `timeout_ms` も上げてください。
+- `tehai.run(worker, idle_ms, handler)` は処理を続け、ジョブがなければ `idle_ms` ごとに確認します。既定のポリシーで指定できるのは10秒までです。延ばす場合はポリシーの `timeout_ms` も上げてください。
 - `run` は接続断や競合では止まらず、`idle_ms` 後に再開します。権限不足や SQL の誤りなど、待っても直らないエラーでは終了します。
 - 処理が `Err` を返すか時間切れになると再試行します。間隔は1秒から始まり、試行のたびに倍になって最大1時間です。実際の待ち時間は、その50〜100% の範囲でばらつきます。`worker.backoff(base_ms, max_ms)?` で変更できます。
 - 1つの `run` は1件ずつ処理します。並行数を増やすには、プロセスを増やすか、`Task.join` で複数の `run` を動かします。
