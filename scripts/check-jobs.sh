@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
 # For postgres, provide an empty database matching files() in
 # examples/orders/src/setup.shiki and TEHAI_PG_PASSWORD.
+# Pass native as the second argument to test a native executable.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 dialect=${1:-sqlite}
+mode=${2:-interpreter}
 app=examples/orders
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
@@ -13,14 +15,21 @@ case $dialect in
     export PGPASSWORD=${TEHAI_PG_PASSWORD:?set the password of the tehai role}
     sql() { psql -X -q -A -t -v ON_ERROR_STOP=1 -h 127.0.0.1 -U tehai -d tehai -c "$1"; }
     ;;
-  *) echo "usage: $0 [sqlite|postgres]" >&2; exit 2 ;;
+  *) echo "usage: $0 [sqlite|postgres] [interpreter|native]" >&2; exit 2 ;;
 esac
 setup=$(shiki run "$app" --locked -- setup "$dialect")
 printf '%s\n' "${setup%%$'\n'*}" > "$tmp/policy.json"
 # Fails without changes when the tables already exist.
 sql "${setup#*$'\n'}"
 shiki check "$app" --locked --policy "$tmp/policy.json"
-run() { shiki run "$app" --locked --policy "$tmp/policy.json" -- "$@"; }
+case $mode in
+  interpreter) run() { shiki run "$app" --locked --policy "$tmp/policy.json" -- "$@"; } ;;
+  native)
+    shiki build "$app" --locked --target native -o "$tmp/orders"
+    run() { "$tmp/orders" --policy "$tmp/policy.json" -- "$@"; }
+    ;;
+  *) echo "usage: $0 [sqlite|postgres] [interpreter|native]" >&2; exit 2 ;;
+esac
 expect() {
   if [[ $2 != "$3" ]]; then
     echo "$dialect: $1: expected <$2>, got <$3>" >&2
@@ -48,4 +57,4 @@ expect 'deliveries without duplicates' 120 "$(sql 'SELECT count(*) FROM deliveri
 expect 'workers that took part' 3 "$(sql 'SELECT count(DISTINCT worker) FROM deliveries')"
 expect 'finished jobs' 120 "$(sql "SELECT count(*) FROM tehai_jobs WHERE queue = 'mail' AND state = 'done'")"
 expect 'job taken over from the vanished worker' 1 "$(sql "SELECT count(*) FROM tehai_jobs WHERE queue = 'mail' AND attempt = 2")"
-echo "$dialect jobs OK"
+echo "$dialect $mode jobs OK"

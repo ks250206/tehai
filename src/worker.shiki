@@ -42,59 +42,61 @@ impl Worker {
     let _ = retry.backoff_options(64, base_ms, max_ms, 0)?
     Ok(Worker { base_ms, max_ms, ..self })
   }
+}
 
-  /// Take one due job, run it and store the outcome. A handler may run more than
-  /// once for the same job, so make it idempotent or use finish_in.
-  pub async fn step(self: Self, handler: async fn(Job) -> Result[Unit, String] effects { Async | e }) -> Result[Step, db.DbError] effects { Async, Clock, Database | e } {
-    let queue = self.queue
-    let Some(job) = await queue.take(self.timeout_ms + GRACE_MS)? else {
-      return Ok(Idle)
+// Not methods: Shiki 0.14.1 native builds reject methods whose effects are open.
+
+/// Take one due job, run it and store the outcome. A handler may run more than
+/// once for the same job, so make it idempotent or use finish_in.
+pub async fn step(worker: Worker, handler: async fn(Job) -> Result[Unit, String] effects { Async | e }) -> Result[Step, db.DbError] effects { Async, Clock, Database | e } {
+  let queue = worker.queue
+  let Some(job) = await queue.take(worker.timeout_ms + GRACE_MS)? else {
+    return Ok(Idle)
+  }
+  let result = match await Task.timeout(worker.timeout_ms, handler(job)) {
+    Ok(inner) => inner,
+    Err(message) => Err(message),
+  }
+  match result {
+    Ok(_) => Ok(if await queue.finish(job)? { Done(job.id) } else { Lost(job.id) }),
+    Err(reason) => {
+      if job.attempt >= job.max_attempts {
+        return Ok(if await queue.bury(job, reason)? { Failed(job.id) } else { Lost(job.id) })
+      }
+      let wait = delay_after(job, worker.base_ms, worker.max_ms).unwrap_or(worker.max_ms)
+      Ok(if await queue.again(job, reason, wait)? { Retrying(job.id, wait) } else { Lost(job.id) })
+    },
+  }
+}
+
+/// Run until no job is due. Returns the number of attempts made.
+pub async fn drain(worker: Worker, handler: async fn(Job) -> Result[Unit, String] effects { Async | e }) -> Result[Int, db.DbError] effects { Async, Clock, Database | e } {
+  let mut count = 0
+  loop {
+    match await step(worker, handler)? {
+      Idle => return Ok(count),
+      _ => { count = count + 1 },
     }
-    let result = match await Task.timeout(self.timeout_ms, handler(job)) {
-      Ok(inner) => inner,
-      Err(message) => Err(message),
-    }
-    match result {
-      Ok(_) => Ok(if await queue.finish(job)? { Done(job.id) } else { Lost(job.id) }),
-      Err(reason) => {
-        if job.attempt >= job.max_attempts {
-          return Ok(if await queue.bury(job, reason)? { Failed(job.id) } else { Lost(job.id) })
-        }
-        let wait = delay_after(job, self.base_ms, self.max_ms).unwrap_or(self.max_ms)
-        Ok(if await queue.again(job, reason, wait)? { Retrying(job.id, wait) } else { Lost(job.id) })
+  }
+}
+
+/// Run until a permanent database error, polling every `idle_ms` when nothing is
+/// due (up to 10 seconds unless the policy raises timeout_ms). Stopping the process is safe: an unfinished job is offered again later.
+pub async fn run(worker: Worker, idle_ms: Int, handler: async fn(Job) -> Result[Unit, String] effects { Async | e }) -> Result[Unit, db.DbError] effects { Async, Clock, Database | e } {
+  if idle_ms < 1 {
+    return Err(db.Query("expected a positive polling interval"))
+  }
+  loop {
+    let rest = match await step(worker, handler) {
+      Ok(Idle) => true,
+      Ok(_) => false,
+      Err(err) => if db.retryable(err) { true } else {
+        return Err(err)
       },
     }
-  }
-
-  /// Run until no job is due. Returns the number of attempts made.
-  pub async fn drain(self: Self, handler: async fn(Job) -> Result[Unit, String] effects { Async | e }) -> Result[Int, db.DbError] effects { Async, Clock, Database | e } {
-    let mut count = 0
-    loop {
-      match await self.step(handler)? {
-        Idle => return Ok(count),
-        _ => { count = count + 1 },
-      }
-    }
-  }
-
-  /// Run until a permanent database error, polling every `idle_ms` when nothing is
-  /// due (up to 10 seconds unless the policy raises timeout_ms). Stopping the process is safe: an unfinished job is offered again later.
-  pub async fn run(self: Self, idle_ms: Int, handler: async fn(Job) -> Result[Unit, String] effects { Async | e }) -> Result[Unit, db.DbError] effects { Async, Clock, Database | e } {
-    if idle_ms < 1 {
-      return Err(db.Query("expected a positive polling interval"))
-    }
-    loop {
-      let rest = match await self.step(handler) {
-        Ok(Idle) => true,
-        Ok(_) => false,
-        Err(err) => if db.retryable(err) { true } else {
-          return Err(err)
-        },
-      }
-      if rest {
-        // Longer sleeps than the host policy allows fail at once; do not spin.
-        (await Task.sleep(idle_ms)).map_err(fn(message: String) { db.Query(message) })?
-      }
+    if rest {
+      // Longer sleeps than the host policy allows fail at once; do not spin.
+      (await Task.sleep(idle_ms)).map_err(fn(message: String) { db.Query(message) })?
     }
   }
 }

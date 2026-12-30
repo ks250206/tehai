@@ -50,14 +50,14 @@ async fn unique_keys() -> Result[Unit, db.DbError] effects { Async, Clock, Datab
   assert (await queue.push(item)?).is_none()
   assert (await other.push(item)?).is_some()
   let worker = tehai.worker(queue, 1000).unwrap()
-  let step = await worker.step(refuse)?
+  let step = await tehai.step(worker, refuse)?
   let tehai.Step.Failed(id) = step else { panic("expected a failed job") }
   // A failed job frees its key. Retrying it must not create a second active job.
   assert (await queue.push(item)?).is_some()
   assert match await queue.retry(id) { Err(db.Constraint(_)) => true, _ => false }
-  assert await worker.drain(succeed)? == 1
+  assert await tehai.drain(worker, succeed)? == 1
   assert await queue.retry(id)?
-  assert await worker.drain(succeed)? == 1
+  assert await tehai.drain(worker, succeed)? == 1
   let total = await queue.counts()?
   assert total.done == 2 && total.ready == 0 && total.failed == 0
   Ok(())
@@ -67,18 +67,18 @@ async fn retries() -> Result[Unit, db.DbError] effects { Async, Clock, Database 
   let queue = tehai.queue("app", "retries").unwrap()
   let worker = tehai.worker(queue, 300).unwrap().backoff(200, 400).unwrap()
   let id = (await queue.push(tehai.job("p").attempts(2))?).unwrap()
-  let first = await worker.step(refuse)?
+  let first = await tehai.step(worker, refuse)?
   assert match first { tehai.Step.Retrying(n, wait) => n == id && wait >= 100 && wait <= 200, _ => false }
-  assert match await worker.step(refuse)? { tehai.Step.Idle => true, _ => false }
+  assert match await tehai.step(worker, refuse)? { tehai.Step.Idle => true, _ => false }
   let _ = await Task.sleep(250)
-  assert match await worker.step(hang)? { tehai.Step.Failed(n) => n == id, _ => false }
+  assert match await tehai.step(worker, hang)? { tehai.Step.Failed(n) => n == id, _ => false }
   let failed = await queue.failed(10, 0)?
   assert failed.len() == 1 && failed[0].id == id && failed[0].attempt == 2 && failed[0].last_error == Some("timeout")
   assert await queue.retry(id)?
   assert !(await queue.retry(id)?)
-  assert match await worker.step(refuse)? { tehai.Step.Retrying(_, _) => true, _ => false }
+  assert match await tehai.step(worker, refuse)? { tehai.Step.Retrying(_, _) => true, _ => false }
   let _ = await Task.sleep(250)
-  let _ = await worker.step(refuse)?
+  let _ = await tehai.step(worker, refuse)?
   assert (await queue.failed(10, 0)?)[0].last_error == Some("refused p")
   assert await queue.discard(id)?
   assert (await queue.failed(10, 0)?).is_empty()
@@ -119,10 +119,10 @@ async fn polling() -> Result[Unit, db.DbError] effects { Async, Clock, Database 
   let _ = await queue.push(tehai.job("now"))?
   let _ = await queue.push(tehai.job("soon").after(200))?
   // run never returns by itself, so the limit ends it.
-  assert (await Task.timeout(1000, worker.run(50, succeed))).is_err()
+  assert (await Task.timeout(1000, tehai.run(worker, 50, succeed))).is_err()
   assert (await queue.counts()?).done == 2
   // The host refuses to sleep this long. The worker must stop, not spin.
-  assert match await Task.timeout(1000, worker.run(700000, succeed)) { Ok(Err(_)) => true, _ => false }
+  assert match await Task.timeout(1000, tehai.run(worker, 700000, succeed)) { Ok(Err(_)) => true, _ => false }
   Ok(())
 }
 
