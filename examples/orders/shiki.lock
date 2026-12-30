@@ -17,7 +17,7 @@
       "name": "tehai",
       "version": "0.1.0",
       "source": "path",
-      "sha256": "18bfad9b9136477395557b91ecf85c993392dbfd9282075c521829710a80a73d",
+      "sha256": "e027023717b2f6e059a25b8a426946ac9485fa4366d669040b774f41bd5dc837",
       "license": "MIT",
       "effects": [
         "Async",

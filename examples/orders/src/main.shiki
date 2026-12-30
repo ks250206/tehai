@@ -35,7 +35,7 @@ async fn work(queue: tehai.Queue, name: String, start_ms: Int) -> Result[Int, St
     (await confirm(name, job)).map_err(db.describe)
   }
   let worker = tehai.worker(queue, 5000)?
-  (await worker.drain(handler)).map_err(db.describe)
+  (await tehai.drain(worker, handler)).map_err(db.describe)
 }
 
 async fn main() -> Result[Unit, String] effects { Async, Clock, Console, Database } {

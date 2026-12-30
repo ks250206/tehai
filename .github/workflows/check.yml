@@ -46,3 +46,11 @@ jobs:
       - run: scripts/check-jobs.sh postgres
         env:
           TEHAI_PG_PASSWORD: disposable-ci-database
+      - name: Empty the test database
+        run: psql -X -v ON_ERROR_STOP=1 -h 127.0.0.1 -U tehai -d tehai -c 'DROP TABLE deliveries, orders, tehai_jobs'
+        env:
+          PGPASSWORD: disposable-ci-database
+      # SQLite is left out: executables built by Shiki 0.14.1 crash on it (shiki-lang#1064).
+      - run: scripts/check-jobs.sh postgres native
+        env:
+          TEHAI_PG_PASSWORD: disposable-ci-database
