@@ -1,0 +1,56 @@
+---
+title: Tehai 公式ガイド
+description: SQLite / PostgreSQL を使った Shiki 用永続ジョブキューライブラリ Tehai（手配）の公式ガイド
+template: splash
+hero:
+  title: 'Tehai <span>手配</span>'
+  tagline: Shiki Edition 2026 向けの永続ジョブキューライブラリです。ジョブを SQLite または PostgreSQL に保存し、業務データの更新と同じトランザクションでの登録、遅延実行、重複防止、指数バックオフ付き再試行、停止ワーカーからの引き継ぎを複数のワーカーで安全に分担できます。
+  image:
+    html: '<img src="./hero.svg" alt="Tehai の永続ジョブキュー構成図" />'
+  actions:
+    - text: はじめる
+      link: ./guide/start/
+      icon: right-arrow
+    - text: API リファレンス
+      link: ./reference/api/
+      variant: secondary
+---
+
+## 業務データの保存と同時にジョブを登録する
+
+注文の保存と確認メール送信ジョブの登録を 1 つのトランザクションにまとめ、処理側では `finish_in` を使って結果の保存とジョブの完了を同時に確定できます。
+
+```shiki
+import std.db
+import tehai
+
+// 注文の保存とメール送信ジョブの登録を同じトランザクションで行う
+let queue = tehai.queue("app", "mail")?
+
+let tx = db.check(await Db.begin("app"))?
+let _ = db.check(await Db.execute_in(tx, "order_add", number))?
+let _ = await queue.push_in(tx, tehai.job(payload).unique("order-1"))?
+db.check(await Db.commit(tx))?
+
+// ワーカーを起動してジョブを処理する（1回の制限時間 30秒、待機間隔 1秒）
+let worker = tehai.worker(queue, 30000)?
+let handler = async fn(job: tehai.Job) -> Result[Unit, String] effects { Async, Clock, Database } {
+  (await confirm(job)).map_err(db.describe)
+}
+(await tehai.run(worker, 1000, handler)).map_err(db.describe)?
+```
+
+## 目的から探す
+
+- [導入と最小構成](./guide/start/)：`shiki.toml` への追加、テーブル定義とポリシー設定、最小の登録と実行
+- [ジョブの投入とキュー設計](./guide/queue/)：トランザクション内登録、`after` / `at` による遅延実行、重複防止キー、複数キューの使い分け
+- [ワーカーの実行と引き継ぎ](./guide/worker/)：`run`・`drain`・`step` の使い分け、リースと時間制限、`claim` と `finish_in` による二重保存の防止、並行実行
+- [再試行・失敗管理と DB 運用](./guide/retries-and-db/)：指数バックオフとジッター、`failed` / `retry` / `discard` / `purge`、SQLite と PostgreSQL のスキーマと運用上の注意
+- [API リファレンス](./reference/api/)：`tehai` が公開するすべての型・関数・メソッドの一覧
+
+## 関連するガイド
+
+- [Hikyaku（飛脚）](https://ks250206.github.io/hikyaku/)：HTTP サーバー・ルーティングライブラリ。リクエスト処理中に Tehai へジョブを登録する構成と組み合わせて使えます。
+- [Shazo（写像）](https://ks250206.github.io/shazo/)：Shiki の型安全なデータアクセス・マッピングライブラリ。
+- [Kura（蔵）](https://ks250206.github.io/kura/)：ファイル・オブジェクトストレージライブラリ。大きな添付ファイルや変換対象を Kura に保存し、処理を Tehai のジョブで非同期化する構成に向いています。
+- [Shiki 言語ガイド](https://ks250206.github.io/shiki-lang/)：Shiki の文法、エフェクトシステム、非同期処理（`Async` / `Clock` / `Database`）の基礎を学べます。
