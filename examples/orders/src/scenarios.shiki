@@ -35,7 +35,7 @@ async fn order_and_time() -> Result[Unit, db.DbError] effects { Async, Clock, Da
   assert (await queue.take(60000)?).unwrap().payload == "first"
   assert (await queue.take(60000)?).unwrap().payload == "second"
   assert (await queue.take(60000)?).is_none()
-  let _ = await Task.sleep(800)
+  assert (await Task.sleep(800)).is_ok()
   assert (await queue.take(60000)?).unwrap().payload == "later"
   assert (await queue.push(tehai.job("x").attempts(0))).is_err()
   assert (await queue.push(tehai.job("x").after(-9000000000000))).is_err()
@@ -70,14 +70,14 @@ async fn retries() -> Result[Unit, db.DbError] effects { Async, Clock, Database 
   let first = await tehai.step(worker, refuse)?
   assert match first { tehai.Step.Retrying(n, wait) => n == id && wait >= 100 && wait <= 200, _ => false }
   assert match await tehai.step(worker, refuse)? { tehai.Step.Idle => true, _ => false }
-  let _ = await Task.sleep(250)
+  assert (await Task.sleep(250)).is_ok()
   assert match await tehai.step(worker, hang)? { tehai.Step.Failed(n) => n == id, _ => false }
   let failed = await queue.failed(10, 0)?
   assert failed.len() == 1 && failed[0].id == id && failed[0].attempt == 2 && failed[0].last_error == Some("timeout")
   assert await queue.retry(id)?
   assert !(await queue.retry(id)?)
   assert match await tehai.step(worker, refuse)? { tehai.Step.Retrying(_, _) => true, _ => false }
-  let _ = await Task.sleep(250)
+  assert (await Task.sleep(250)).is_ok()
   let _ = await tehai.step(worker, refuse)?
   assert (await queue.failed(10, 0)?)[0].last_error == Some("refused p")
   assert await queue.discard(id)?
@@ -89,7 +89,7 @@ async fn takeover() -> Result[Unit, db.DbError] effects { Async, Clock, Database
   let queue = tehai.queue("app", "takeover").unwrap()
   let _ = await queue.push(tehai.job("slow").attempts(2))?
   let stale = (await queue.take(1)?).unwrap()
-  let _ = await Task.sleep(20)
+  assert (await Task.sleep(20)).is_ok()
   let current = (await queue.take(60000)?).unwrap()
   assert current.id == stale.id && current.attempt == 2 && current.claim > stale.claim
   // The first worker wakes up. None of its results may count.
@@ -102,12 +102,12 @@ async fn takeover() -> Result[Unit, db.DbError] effects { Async, Clock, Database
   assert await queue.finish(current)?
   assert await queue.finish(current)?
   assert await queue.purge(60000)? == 0
-  let _ = await Task.sleep(20)
+  assert (await Task.sleep(20)).is_ok()
   assert await queue.purge(0)? == 1
   // A job that kills its worker every time ends up in the failed jobs.
   let _ = await queue.push(tehai.job("poison").attempts(1))?
   let _ = await queue.take(1)?
-  let _ = await Task.sleep(20)
+  assert (await Task.sleep(20)).is_ok()
   assert (await queue.take(1000)?).is_none()
   assert (await queue.failed(1, 0)?)[0].last_error == Some("the worker stopped before finishing")
   Ok(())

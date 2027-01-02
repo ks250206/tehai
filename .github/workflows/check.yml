@@ -27,12 +27,12 @@ jobs:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
-      - name: Install Shiki 0.14.1
+      - name: Install Shiki 0.15.2
         run: |
-          name=shiki-0.14.1-x86_64-unknown-linux-gnu
+          name=shiki-0.15.2-x86_64-unknown-linux-gnu
           curl -fsSL --retry 3 -o "$RUNNER_TEMP/$name.zip" \
-            "https://github.com/ks250206/shiki-lang/releases/download/v0.14.1/$name.zip"
-          echo "f3cdfc72660b28d8517eee7fb5d7f67a42c3894cd9e5216755247dcc8d8bba5d  $RUNNER_TEMP/$name.zip" | sha256sum -c -
+            "https://github.com/ks250206/shiki-lang/releases/download/v0.15.2/$name.zip"
+          echo "1d0267dce122ad89c2c5f93e027d6d1f836d62ff78d3d51b2ace87492a6845ce  $RUNNER_TEMP/$name.zip" | sha256sum -c -
           unzip -q "$RUNNER_TEMP/$name.zip" -d "$RUNNER_TEMP"
           echo "$RUNNER_TEMP/$name" >> "$GITHUB_PATH"
       - run: scripts/check.sh
@@ -43,6 +43,7 @@ jobs:
             sudo apt-get install -y sqlite3
           fi
       - run: scripts/check-jobs.sh sqlite
+      - run: scripts/check-jobs.sh sqlite native
       - run: scripts/check-jobs.sh postgres
         env:
           TEHAI_PG_PASSWORD: disposable-ci-database
@@ -50,7 +51,6 @@ jobs:
         run: psql -X -v ON_ERROR_STOP=1 -h 127.0.0.1 -U tehai -d tehai -c 'DROP TABLE deliveries, orders, tehai_jobs'
         env:
           PGPASSWORD: disposable-ci-database
-      # SQLite is left out: executables built by Shiki 0.14.1 crash on it (shiki-lang#1064).
       - run: scripts/check-jobs.sh postgres native
         env:
           TEHAI_PG_PASSWORD: disposable-ci-database

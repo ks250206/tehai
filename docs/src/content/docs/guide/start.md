@@ -7,9 +7,8 @@ Tehai（手配）は、Shiki Edition 2026 向けの永続ジョブキューラ�
 
 ## 前提条件
 
-- Shiki CLI 0.14.1 以降（Edition 2026）
+- Shiki CLI 0.15.2 以降（Edition 2026）
 - SQLite または PostgreSQL データベース
-- ネイティブビルドで SQLite を使う場合は [shiki-lang #1064](https://github.com/ks250206/shiki-lang/issues/1064) の修正を含む Shiki ツールチェーンが必要です。
 
 ## 依存関係を追加する
 
